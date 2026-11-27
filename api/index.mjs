@@ -1,28 +1,63 @@
-import express, { type Express } from 'express';
-import dotenv from 'dotenv';
-import { getSupabaseAdmin, verifyBearerUser } from '../lib/supabaseAdmin';
+import express from 'express';
+import { createClient } from '@supabase/supabase-js';
 
-dotenv.config();
-
-const COLLEGE_NAME = process.env.VITE_COLLEGE_NAME || 'JECRC University';
-const ALLOWED_EMAIL_DOMAIN = (process.env.VITE_ALLOWED_EMAIL_DOMAIN || 'jecrcu.edu.in')
-  .toLowerCase()
-  .trim();
-const ENV_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || process.env.VITE_ADMIN_EMAIL || '')
-  .toLowerCase()
-  .trim();
-
-interface SiteSettingsState {
-  adminEmail: string;
-  loginsEnabled: boolean;
-  signupsEnabled: boolean;
-  showcaseAdminEmail: boolean;
-  siteNotice: string;
-  forceLogoutAllAt: string | null;
+function normalizeUrl(raw) {
+  return (raw || '').trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, '');
 }
 
-const runtimeSiteOverlay: SiteSettingsState = {
-  adminEmail: ENV_ADMIN_EMAIL,
+function getSupabaseAdmin() {
+  const url = normalizeUrl(process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL);
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+  if (!url || !serviceRoleKey || serviceRoleKey.includes('your-supabase')) {
+    return null;
+  }
+
+  return createClient(url, serviceRoleKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  });
+}
+
+async function verifyBearerUser(authHeader) {
+  const admin = getSupabaseAdmin();
+  if (!admin || !authHeader || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) return null;
+
+  const { data, error } = await admin.auth.getUser(token);
+  if (error || !data.user || !data.user.email) {
+    return null;
+  }
+
+  return {
+    id: data.user.id,
+    email: data.user.email.toLowerCase(),
+    emailConfirmedAt: data.user.email_confirmed_at ?? null,
+    lastSignInAt: data.user.last_sign_in_at ?? null,
+    appMetadata: data.user.app_metadata || {},
+  };
+}
+
+function getEnvSettings() {
+  return {
+    collegeName: process.env.VITE_COLLEGE_NAME || 'JECRC University',
+    allowedEmailDomain: (process.env.VITE_ALLOWED_EMAIL_DOMAIN || 'jecrcu.edu.in')
+      .toLowerCase()
+      .trim(),
+    envAdminEmail: (process.env.ADMIN_EMAIL || process.env.VITE_ADMIN_EMAIL || '')
+      .toLowerCase()
+      .trim(),
+  };
+}
+
+const runtimeSiteOverlay = {
+  adminEmail: (process.env.ADMIN_EMAIL || process.env.VITE_ADMIN_EMAIL || '').toLowerCase().trim(),
   loginsEnabled: true,
   signupsEnabled: true,
   showcaseAdminEmail: true,
@@ -30,18 +65,21 @@ const runtimeSiteOverlay: SiteSettingsState = {
   forceLogoutAllAt: null,
 };
 
-function isBasicValidEmail(rawEmail: string): boolean {
+function isBasicValidEmail(rawEmail) {
   const email = rawEmail.trim().toLowerCase();
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
-async function getSiteSettings(): Promise<SiteSettingsState> {
+async function getSiteSettings() {
+  const { envAdminEmail } = getEnvSettings();
   const admin = getSupabaseAdmin();
   if (!admin) {
-    return { ...runtimeSiteOverlay };
+    return {
+      ...runtimeSiteOverlay,
+      adminEmail: runtimeSiteOverlay.adminEmail || envAdminEmail,
+    };
   }
 
-  // Try extended columns first; fall back cleanly if user hasn't re-run schema.sql yet
   const extRes = await admin
     .from('app_config')
     .select(
@@ -51,17 +89,10 @@ async function getSiteSettings(): Promise<SiteSettingsState> {
     .maybeSingle();
 
   if (!extRes.error && extRes.data) {
-    const row = extRes.data as {
-      admin_email?: string | null;
-      logins_enabled?: boolean | null;
-      signups_enabled?: boolean | null;
-      showcase_admin_email?: boolean | null;
-      site_notice?: string | null;
-      force_logout_all_at?: string | null;
-    };
+    const row = extRes.data;
     const resolvedAdmin = (
       row.admin_email ||
-      ENV_ADMIN_EMAIL ||
+      envAdminEmail ||
       runtimeSiteOverlay.adminEmail ||
       ''
     )
@@ -76,7 +107,6 @@ async function getSiteSettings(): Promise<SiteSettingsState> {
     return { ...runtimeSiteOverlay };
   }
 
-  // Fallback query for base app_config schema
   const baseRes = await admin
     .from('app_config')
     .select('admin_email')
@@ -86,7 +116,7 @@ async function getSiteSettings(): Promise<SiteSettingsState> {
   if (!baseRes.error && baseRes.data) {
     const resolvedAdmin = (
       baseRes.data.admin_email ||
-      ENV_ADMIN_EMAIL ||
+      envAdminEmail ||
       runtimeSiteOverlay.adminEmail ||
       ''
     )
@@ -98,9 +128,9 @@ async function getSiteSettings(): Promise<SiteSettingsState> {
   return { ...runtimeSiteOverlay };
 }
 
-async function saveSiteSettings(next: Partial<SiteSettingsState>): Promise<SiteSettingsState> {
+async function saveSiteSettings(next) {
   const current = await getSiteSettings();
-  const merged: SiteSettingsState = {
+  const merged = {
     adminEmail:
       typeof next.adminEmail === 'string'
         ? next.adminEmail.toLowerCase().trim()
@@ -152,14 +182,14 @@ async function saveSiteSettings(next: Partial<SiteSettingsState>): Promise<SiteS
   return merged;
 }
 
-function isAllowedCampusEmail(rawEmail: string, activeAdminEmail: string): boolean {
+function isAllowedCampusEmail(rawEmail, activeAdminEmail, allowedEmailDomain) {
   const email = rawEmail.toLowerCase().trim();
   const parts = email.split('@');
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
     return false;
   }
   const domain = parts[1];
-  if (domain === ALLOWED_EMAIL_DOMAIN) {
+  if (domain === allowedEmailDomain) {
     return true;
   }
   if (activeAdminEmail && email === activeAdminEmail.toLowerCase().trim()) {
@@ -168,7 +198,7 @@ function isAllowedCampusEmail(rawEmail: string, activeAdminEmail: string): boole
   return false;
 }
 
-export function createApiApp(): Express {
+export function createApiApp() {
   const app = express();
   app.use(express.json({ limit: '100kb' }));
 
@@ -179,6 +209,7 @@ export function createApiApp(): Express {
 
   // Public non-secret configuration for the client
   app.get('/api/config', async (_req, res) => {
+    const { collegeName, allowedEmailDomain } = getEnvSettings();
     const rawUrl = (process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const supabaseConfigured = Boolean(
       rawUrl && process.env.VITE_SUPABASE_ANON_KEY && !rawUrl.includes('your-project-id')
@@ -187,8 +218,8 @@ export function createApiApp(): Express {
     const settings = await getSiteSettings();
 
     res.json({
-      collegeName: COLLEGE_NAME,
-      allowedEmailDomain: ALLOWED_EMAIL_DOMAIN,
+      collegeName,
+      allowedEmailDomain,
       adminEmailConfigured: Boolean(settings.adminEmail),
       publicAdminEmail: settings.showcaseAdminEmail ? settings.adminEmail : '',
       showcaseAdminEmail: settings.showcaseAdminEmail,
@@ -199,8 +230,9 @@ export function createApiApp(): Express {
     });
   });
 
-  // Pre-flight login validation (supports personal admin email + student login pause enforcement)
+  // Pre-flight login validation
   app.post('/api/auth/validate-login', async (req, res) => {
+    const { allowedEmailDomain } = getEnvSettings();
     const email = typeof req.body?.email === 'string' ? req.body.email.toLowerCase().trim() : '';
     if (!email || !isBasicValidEmail(email)) {
       res.status(400).json({ valid: false, error: 'Please enter a valid email address.' });
@@ -210,10 +242,10 @@ export function createApiApp(): Express {
     const settings = await getSiteSettings();
     const isAdminEmail = Boolean(settings.adminEmail && email === settings.adminEmail);
 
-    if (!isAdminEmail && !isAllowedCampusEmail(email, settings.adminEmail)) {
+    if (!isAdminEmail && !isAllowedCampusEmail(email, settings.adminEmail, allowedEmailDomain)) {
       res.status(403).json({
         valid: false,
-        error: `Only @${ALLOWED_EMAIL_DOMAIN} students or the designated campus admin can sign in.`,
+        error: `Only @${allowedEmailDomain} students or the designated campus admin can sign in.`,
       });
       return;
     }
@@ -232,6 +264,7 @@ export function createApiApp(): Express {
 
   // Backend pre-flight validation for signup domain, signup toggle, and consent
   app.post('/api/auth/validate-signup', async (req, res) => {
+    const { collegeName, allowedEmailDomain } = getEnvSettings();
     const email = typeof req.body?.email === 'string' ? req.body.email.toLowerCase().trim() : '';
     const consentAccepted = req.body?.consentAccepted === true;
 
@@ -246,10 +279,10 @@ export function createApiApp(): Express {
     const settings = await getSiteSettings();
     const isAdminEmail = Boolean(settings.adminEmail && email === settings.adminEmail);
 
-    if (!isAllowedCampusEmail(email, settings.adminEmail)) {
+    if (!isAllowedCampusEmail(email, settings.adminEmail, allowedEmailDomain)) {
       res.status(403).json({
         valid: false,
-        error: `Only @${ALLOWED_EMAIL_DOMAIN} student email addresses can register for ${COLLEGE_NAME}.`,
+        error: `Only @${allowedEmailDomain} student email addresses can register for ${collegeName}.`,
       });
       return;
     }
@@ -265,7 +298,7 @@ export function createApiApp(): Express {
     res.json({ valid: true, isAdminEmail });
   });
 
-  // Authenticated session enforcement check (detects admin force-logout, pause, or suspension)
+  // Authenticated session enforcement check
   app.get('/api/session/status', async (req, res) => {
     const admin = getSupabaseAdmin();
     if (!admin) {
@@ -377,10 +410,7 @@ export function createApiApp(): Express {
     }
   });
 
-  // --------------------------------------------------------------------------
-  // Admin Verification Helper (Single Designated Admin Email + Confirmed JWT)
-  // --------------------------------------------------------------------------
-  async function verifyAdminRequest(req: express.Request, res: express.Response) {
+  async function verifyAdminRequest(req, res) {
     const admin = getSupabaseAdmin();
     if (!admin) {
       res.status(503).json({
@@ -424,7 +454,7 @@ export function createApiApp(): Express {
     return { admin, callerId: caller.id, callerEmail: caller.email, settings };
   }
 
-  // Admin Overview: Full User/Email Directory + Auth Metadata + Feature Stats + Meetups + Reports
+  // Admin Overview
   app.get('/api/admin/overview', async (req, res) => {
     const ctx = await verifyAdminRequest(req, res);
     if (!ctx) return;
@@ -475,7 +505,7 @@ export function createApiApp(): Express {
 
     const mergedStudents = rawProfiles.map((p) => {
       const authUser = authUserMap.get(p.id);
-      const appMeta = (authUser?.app_metadata as Record<string, unknown> | undefined) || {};
+      const appMeta = authUser?.app_metadata || {};
       return {
         ...p,
         email_confirmed_at: authUser?.email_confirmed_at ?? null,
@@ -487,7 +517,7 @@ export function createApiApp(): Express {
 
     for (const authUser of authUsersRes.data?.users || []) {
       if (!profileMap.has(authUser.id) && authUser.email) {
-        const appMeta = (authUser.app_metadata as Record<string, unknown> | undefined) || {};
+        const appMeta = authUser.app_metadata || {};
         mergedStudents.push({
           id: authUser.id,
           name: '',
@@ -528,13 +558,9 @@ export function createApiApp(): Express {
       };
     });
 
-    const groupedUserIds = new Set<string>();
+    const groupedUserIds = new Set();
     const meetupGroups = (groupsRes.data || []).map((g) => {
-      const rawMembers = Array.isArray(
-        (g as { meetup_members?: { user_id: string; status: 'active' | 'left' }[] }).meetup_members
-      )
-        ? (g as { meetup_members: { user_id: string; status: 'active' | 'left' }[] }).meetup_members
-        : [];
+      const rawMembers = Array.isArray(g.meetup_members) ? g.meetup_members : [];
 
       const members = rawMembers.map((m) => {
         groupedUserIds.add(m.user_id);
@@ -548,10 +574,10 @@ export function createApiApp(): Express {
       });
 
       return {
-        id: (g as { id: string }).id,
-        week_key: (g as { week_key: string }).week_key,
-        campus_spot: (g as { campus_spot: string }).campus_spot,
-        meeting_slot: (g as { meeting_slot: string }).meeting_slot,
+        id: g.id,
+        week_key: g.week_key,
+        campus_spot: g.campus_spot,
+        meeting_slot: g.meeting_slot,
         members,
       };
     });
@@ -655,7 +681,7 @@ export function createApiApp(): Express {
       return;
     }
 
-    const existingMeta = (userRes.user.app_metadata as Record<string, unknown> | undefined) || {};
+    const existingMeta = userRes.user.app_metadata || {};
     const { error } = await ctx.admin.auth.admin.updateUserById(targetUserId, {
       app_metadata: { ...existingMeta, force_logout_at: new Date().toISOString() },
     });
@@ -680,7 +706,7 @@ export function createApiApp(): Express {
     let count = 0;
     for (const u of listData?.users || []) {
       if (u.id === ctx.callerId) continue;
-      const existingMeta = (u.app_metadata as Record<string, unknown> | undefined) || {};
+      const existingMeta = u.app_metadata || {};
       await ctx.admin.auth.admin.updateUserById(u.id, {
         app_metadata: { ...existingMeta, force_logout_at: nowIso },
       });
@@ -855,39 +881,27 @@ export function createApiApp(): Express {
       ctx.admin.from('blocks').select('blocker_id, blocked_id'),
     ]);
 
-    const alreadyGrouped = new Set<string>();
+    const alreadyGrouped = new Set();
     for (const g of existingGroupsRes.data || []) {
-      const members = Array.isArray((g as { meetup_members?: { user_id: string }[] }).meetup_members)
-        ? (g as { meetup_members: { user_id: string }[] }).meetup_members
-        : [];
+      const members = Array.isArray(g.meetup_members) ? g.meetup_members : [];
       for (const m of members) {
         alreadyGrouped.add(m.user_id);
       }
     }
 
     const profileMap = new Map((profilesRes.data || []).map((p) => [p.id, p]));
-    const blockPairs = new Set<string>();
+    const blockPairs = new Set();
     for (const b of blocksRes.data || []) {
       blockPairs.add(`${b.blocker_id}:${b.blocked_id}`);
       blockPairs.add(`${b.blocked_id}:${b.blocker_id}`);
     }
 
-    interface PoolMember {
-      id: string;
-      slots: string[];
-      interests: string[];
-      hobbies: string[];
-      skills_known: string[];
-      skills_wanted: string[];
-      looking_for: string[];
-    }
-
-    const pool: PoolMember[] = (optInsRes.data || [])
+    const pool = (optInsRes.data || [])
       .filter(
         (o) => !alreadyGrouped.has(o.user_id) && profileMap.has(o.user_id) && o.free_slots?.length > 0
       )
       .map((o) => {
-        const p = profileMap.get(o.user_id)!;
+        const p = profileMap.get(o.user_id);
         return {
           id: o.user_id,
           slots: o.free_slots || [],
@@ -909,8 +923,8 @@ export function createApiApp(): Express {
       return;
     }
 
-    function pairScore(a: PoolMember, b: PoolMember): number {
-      const overlap = (x: string[], y: string[]) => x.filter((v) => y.includes(v)).length;
+    function pairScore(a, b) {
+      const overlap = (x, y) => x.filter((v) => y.includes(v)).length;
       return (
         overlap(a.skills_known, b.skills_wanted) * 3 +
         overlap(a.skills_wanted, b.skills_known) * 3 +
@@ -920,15 +934,15 @@ export function createApiApp(): Express {
       );
     }
 
-    function isBlocked(aId: string, bId: string): boolean {
+    function isBlocked(aId, bId) {
       return blockPairs.has(`${aId}:${bId}`);
     }
 
     const remaining = [...pool];
-    const formedGroups: { slot: string; members: PoolMember[] }[] = [];
+    const formedGroups = [];
 
     while (remaining.length >= 3) {
-      const slotMap = new Map<string, PoolMember[]>();
+      const slotMap = new Map();
       for (const m of remaining) {
         for (const s of m.slots) {
           const list = slotMap.get(s) || [];
@@ -948,7 +962,7 @@ export function createApiApp(): Express {
       const [bestSlot, slotCandidates] = viableSlots[0];
       const targetSize = slotCandidates.length === 4 || slotCandidates.length >= 7 ? 4 : 3;
       const seed = slotCandidates[0];
-      const chosen: PoolMember[] = [seed];
+      const chosen = [seed];
 
       const eligibleOthers = slotCandidates
         .slice(1)
@@ -1021,5 +1035,22 @@ export function createApiApp(): Express {
     });
   });
 
+  // Safe JSON error fallback
+  app.use((err, _req, res, _next) => {
+    console.error('API route error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error.' });
+    }
+  });
+
   return app;
+}
+
+const app = createApiApp();
+
+export default function handler(req, res) {
+  if (req.url && !req.url.startsWith('/api')) {
+    req.url = '/api' + (req.url.startsWith('/') ? '' : '/') + req.url;
+  }
+  return app(req, res);
 }
